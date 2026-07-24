@@ -1,0 +1,29 @@
+# Environment
+.env
+.env~
+.venv/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Editor backups
+*.~
+*~
+
+# Pipeline runtime artifacts
+chunks/
+output/
+state.json
+state_full.json
+
+# Large source PDF(s) — store separately
+*.pdf
+
+# Claude / MCP config (local tooling, not project config)
+.claude/
+.mcp.json
+.mcp.json~
