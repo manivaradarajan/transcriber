@@ -85,6 +85,13 @@ def run(config: Config) -> None:
     already_done = sum(
         1 for first, last in ranges if sm.is_completed(state, first, last)
     )
+
+    pending = [
+        (first, last)
+        for first, last in ranges
+        if not sm.is_completed(state, first, last) or config.force
+    ]
+
     calls_per_page = 2 if config.audit else 1
     expected_calls = len(pending) * calls_per_page
     _CONSOLE.print(
@@ -93,12 +100,6 @@ def run(config: Config) -> None:
         f"[bold]Expected API calls:[/] {expected_calls}"
         f"{' (2× — audit enabled)' if config.audit else ''}.\n"
     )
-
-    pending = [
-        (first, last)
-        for first, last in ranges
-        if not sm.is_completed(state, first, last) or config.force
-    ]
 
     state_lock = threading.Lock()
 
