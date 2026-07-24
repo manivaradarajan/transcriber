@@ -22,6 +22,7 @@ from rich.progress import (
 from . import gemini_client as gclient
 from . import state_manager as sm
 from .config import Config, MODEL_FLASH, MODEL_PRO
+from .gemini_client import DailyQuotaExhaustedError
 from .pdf_splitter import build_chunk_ranges, count_pages, extract_chunk
 from .prompt import PAGE_INPUT_TEXT, load_audit_prompt, load_system_prompt
 
@@ -84,9 +85,13 @@ def run(config: Config) -> None:
     already_done = sum(
         1 for first, last in ranges if sm.is_completed(state, first, last)
     )
+    calls_per_page = 2 if config.audit else 1
+    expected_calls = len(pending) * calls_per_page
     _CONSOLE.print(
         f"[green]{already_done}[/] already done, "
-        f"[yellow]{len(ranges) - already_done}[/] remaining.\n"
+        f"[yellow]{len(ranges) - already_done}[/] remaining.  "
+        f"[bold]Expected API calls:[/] {expected_calls}"
+        f"{' (2× — audit enabled)' if config.audit else ''}.\n"
     )
 
     pending = [
@@ -109,38 +114,48 @@ def run(config: Config) -> None:
         task = progress.add_task("Transcribing …", total=len(ranges))
         progress.advance(task, already_done)
 
-        if config.workers == 1:
-            _run_sequential(
-                pending=pending,
-                config=config,
-                client=client,
-                system_prompt=system_prompt,
-                audit_prompt=audit_prompt,
-                pdf_path=pdf_path,
-                output_dir=output_dir,
-                chunks_dir=chunks_dir,
-                state=state,
-                state_path=state_path,
-                state_lock=state_lock,
-                progress=progress,
-                task=task,
+        try:
+            if config.workers == 1:
+                _run_sequential(
+                    pending=pending,
+                    config=config,
+                    client=client,
+                    system_prompt=system_prompt,
+                    audit_prompt=audit_prompt,
+                    pdf_path=pdf_path,
+                    output_dir=output_dir,
+                    chunks_dir=chunks_dir,
+                    state=state,
+                    state_path=state_path,
+                    state_lock=state_lock,
+                    progress=progress,
+                    task=task,
+                )
+            else:
+                _run_parallel(
+                    pending=pending,
+                    config=config,
+                    client=client,
+                    system_prompt=system_prompt,
+                    audit_prompt=audit_prompt,
+                    pdf_path=pdf_path,
+                    output_dir=output_dir,
+                    chunks_dir=chunks_dir,
+                    state=state,
+                    state_path=state_path,
+                    state_lock=state_lock,
+                    progress=progress,
+                    task=task,
+                )
+        except DailyQuotaExhaustedError as exc:
+            _CONSOLE.print(
+                f"\n[bold red]Daily quota exhausted.[/]  {exc}\n"
+                "All completed pages are saved.  "
+                "Resume tomorrow with the same command — "
+                "completed pages will be skipped automatically."
             )
-        else:
-            _run_parallel(
-                pending=pending,
-                config=config,
-                client=client,
-                system_prompt=system_prompt,
-                audit_prompt=audit_prompt,
-                pdf_path=pdf_path,
-                output_dir=output_dir,
-                chunks_dir=chunks_dir,
-                state=state,
-                state_path=state_path,
-                state_lock=state_lock,
-                progress=progress,
-                task=task,
-            )
+            _print_summary(state, ranges, output_dir)
+            return
 
     _print_summary(state, ranges, output_dir)
 
@@ -253,23 +268,26 @@ def _run_sequential(
             time.sleep(config.inter_request_delay_s)
         first_call = False
 
-        _process_page(
-            first=first,
-            last=last,
-            startup_delay=0.0,
-            pdf_path=pdf_path,
-            output_dir=output_dir,
-            chunks_dir=chunks_dir,
-            model=config.model,
-            suffix=config.suffix,
-            client=client,
-            system_prompt=system_prompt,
-            temperature=config.temperature,
-            audit_prompt=audit_prompt,
-            state=state,
-            state_path=state_path,
-            state_lock=state_lock,
-        )
+        try:
+            _process_page(
+                first=first,
+                last=last,
+                startup_delay=0.0,
+                pdf_path=pdf_path,
+                output_dir=output_dir,
+                chunks_dir=chunks_dir,
+                model=config.model,
+                suffix=config.suffix,
+                client=client,
+                system_prompt=system_prompt,
+                temperature=config.temperature,
+                audit_prompt=audit_prompt,
+                state=state,
+                state_path=state_path,
+                state_lock=state_lock,
+            )
+        except DailyQuotaExhaustedError:
+            raise  # let run() handle the user-facing message and exit
         progress.advance(task)
         progress.update(task, description=f"Page {label} — done.")
 
@@ -342,16 +360,24 @@ def _run_parallel(
             ): (first, last)
             for i, (first, last) in enumerate(pending)
         }
+        quota_error: DailyQuotaExhaustedError | None = None
         for fut in as_completed(futures):
             first, last = futures[fut]
             try:
                 fut.result()
+            except DailyQuotaExhaustedError as exc:
+                quota_error = exc
+                for pending_fut in futures:
+                    pending_fut.cancel()
             except Exception as exc:  # noqa: BLE001
                 _LOG.error(
                     "Unhandled exception on page %s: %s",
                     sm.chunk_key(first, last), exc,
                 )
             progress.advance(task)
+
+    if quota_error:
+        raise quota_error
 
 
 # --- Private: per-page worker ---
@@ -426,6 +452,8 @@ def _process_page(
             page_label=label,
             temperature=temperature,
         )
+    except DailyQuotaExhaustedError:
+        raise  # propagate to abort the entire run — do not mark as failed
     except RuntimeError as exc:
         _LOG.error("Page %s failed: %s", label, exc)
         with state_lock:

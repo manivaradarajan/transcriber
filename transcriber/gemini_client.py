@@ -26,6 +26,19 @@ _WAIT_MIN_S: int = 60
 _WAIT_MAX_S: int = 300
 
 
+# --- Custom exceptions ---
+
+
+class DailyQuotaExhaustedError(RuntimeError):
+    """Raised when the Gemini API daily request quota is exhausted.
+
+    Unlike per-minute rate limits, a daily quota cannot recover within a
+    single run.  This exception is intentionally not caught by
+    ``_process_page`` so it propagates to the top-level run loop and aborts
+    the entire pipeline rather than marking every remaining page as failed.
+    """
+
+
 # --- Client construction ---
 
 
@@ -207,9 +220,9 @@ def transcribe_chunk(
         return text
     except Exception as primary_exc:
         if _is_daily_quota_exhausted(primary_exc):
-            raise RuntimeError(
+            raise DailyQuotaExhaustedError(
                 f"Daily quota exhausted on {model} — "
-                "quota resets at midnight UTC. Stop and resume tomorrow."
+                "quota resets at midnight UTC. Aborting run; resume tomorrow."
             ) from primary_exc
         if model == MODEL_PRO:
             raise RuntimeError(
@@ -232,9 +245,9 @@ def transcribe_chunk(
         return text
     except Exception as fallback_exc:
         if _is_daily_quota_exhausted(fallback_exc):
-            raise RuntimeError(
+            raise DailyQuotaExhaustedError(
                 f"Daily quota exhausted on {MODEL_PRO} — "
-                "quota resets at midnight UTC. Stop and resume tomorrow."
+                "quota resets at midnight UTC. Aborting run; resume tomorrow."
             ) from fallback_exc
         raise RuntimeError(
             f"Page {page_label} failed on both {model} and {MODEL_PRO}: "
