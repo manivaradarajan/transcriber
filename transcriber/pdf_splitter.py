@@ -96,7 +96,10 @@ def extract_chunk(
         IndexError: If a page number exceeds the document length.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
-    chunk_name = f"chunk-{first_page:04d}-{last_page:04d}.pdf"
+    # Include the source PDF stem in the chunk name so chunks from different
+    # source PDFs never collide (guards against stale chunks on re-use).
+    pdf_stem = source_pdf.stem.replace(" ", "_")
+    chunk_name = f"chunk-{pdf_stem}-{first_page:04d}-{last_page:04d}.pdf"
     chunk_path = output_dir / chunk_name
 
     if chunk_path.exists():
