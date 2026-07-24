@@ -56,6 +56,14 @@ class Config:
         suffix: Optional string appended to output filenames before the
             extension (e.g. "_v4" → page_006_v4.xml).  Empty string means
             no suffix (standard page_006.xml).
+        workers: Maximum concurrent Gemini API calls.  1 = sequential
+            (safe default).  5 is recommended for paid-tier use.
+        temperature: Sampling temperature for the model. 0.0 (default) forces
+            greedy decoding and eliminates output randomness, which reduces
+            hallucinations.
+        audit: If True, run a second "auditor" API call per page that compares
+            the draft transcription against the image and removes hallucinated
+            words. Doubles API cost and latency.
     """
 
     pdf_path: str = "chanmed1.pdf"
@@ -69,3 +77,6 @@ class Config:
     start_page: int | None = None
     end_page: int | None = None
     suffix: str = ""
+    workers: int = 1
+    temperature: float = 0.0
+    audit: bool = False

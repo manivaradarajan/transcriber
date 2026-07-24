@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -21,13 +23,13 @@ from . import gemini_client as gclient
 from . import state_manager as sm
 from .config import Config, MODEL_FLASH, MODEL_PRO
 from .pdf_splitter import build_chunk_ranges, count_pages, extract_chunk
-from .prompt import PAGE_INPUT_TEXT, load_system_prompt
+from .prompt import PAGE_INPUT_TEXT, load_audit_prompt, load_system_prompt
 
 _LOG = logging.getLogger(__name__)
 _CONSOLE = Console()
 
 
-# ---  Public entry points ---
+# --- Public entry points ---
 
 
 def run(config: Config) -> None:
@@ -37,12 +39,16 @@ def run(config: Config) -> None:
     and transcribed individually.  A ``state.json`` file records completed
     pages so the run can be safely interrupted and resumed.
 
+    When ``config.workers > 1`` a :class:`ThreadPoolExecutor` is used to
+    process multiple pages concurrently.  Workers are staggered at startup
+    by ``config.inter_request_delay_s`` seconds to avoid a burst; tenacity
+    in :mod:`gemini_client` handles any subsequent 429 back-off.
+
     Args:
         config: Runtime configuration.
 
     Raises:
         FileNotFoundError: If the source PDF or prompt file is missing.
-        RuntimeError: If a page fails after all retries.
     """
     pdf_path = Path(config.pdf_path)
     output_dir = Path(config.output_dir)
@@ -52,6 +58,7 @@ def run(config: Config) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     system_prompt = load_system_prompt()
+    audit_prompt = load_audit_prompt() if config.audit else None
     total_pages = count_pages(pdf_path)
 
     _CONSOLE.print(
@@ -67,6 +74,7 @@ def run(config: Config) -> None:
         f"[bold]Model:[/] {config.model}  |  "
         f"[bold]Pages/call:[/] {config.chunk_size}  |  "
         f"[bold]API calls:[/] {len(ranges)}  |  "
+        f"[bold]Workers:[/] {config.workers}  |  "
         f"[bold]Delay:[/] {config.inter_request_delay_s}s"
     )
 
@@ -81,6 +89,14 @@ def run(config: Config) -> None:
         f"[yellow]{len(ranges) - already_done}[/] remaining.\n"
     )
 
+    pending = [
+        (first, last)
+        for first, last in ranges
+        if not sm.is_completed(state, first, last) or config.force
+    ]
+
+    state_lock = threading.Lock()
+
     with Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
@@ -93,63 +109,38 @@ def run(config: Config) -> None:
         task = progress.add_task("Transcribing …", total=len(ranges))
         progress.advance(task, already_done)
 
-        first_call = True
-        for first, last in ranges:
-            label = sm.chunk_key(first, last)
-
-            if sm.is_completed(state, first, last) and not config.force:
-                progress.update(
-                    task,
-                    description=f"[dim]Skip page {label}[/dim]",
-                )
-                continue
-
-            progress.update(
-                task, description=f"Page {label} — extracting …"
+        if config.workers == 1:
+            _run_sequential(
+                pending=pending,
+                config=config,
+                client=client,
+                system_prompt=system_prompt,
+                audit_prompt=audit_prompt,
+                pdf_path=pdf_path,
+                output_dir=output_dir,
+                chunks_dir=chunks_dir,
+                state=state,
+                state_path=state_path,
+                state_lock=state_lock,
+                progress=progress,
+                task=task,
             )
-            chunk_pdf = extract_chunk(pdf_path, first, last, chunks_dir)
-
-            progress.update(
-                task, description=f"Page {label} — uploading …"
+        else:
+            _run_parallel(
+                pending=pending,
+                config=config,
+                client=client,
+                system_prompt=system_prompt,
+                audit_prompt=audit_prompt,
+                pdf_path=pdf_path,
+                output_dir=output_dir,
+                chunks_dir=chunks_dir,
+                state=state,
+                state_path=state_path,
+                state_lock=state_lock,
+                progress=progress,
+                task=task,
             )
-            file_uri = gclient.upload_pdf(client, chunk_pdf)
-
-            # Polite inter-request delay (skip before the very first call).
-            if not first_call:
-                _LOG.debug(
-                    "Sleeping %.1fs before next API call …",
-                    config.inter_request_delay_s,
-                )
-                time.sleep(config.inter_request_delay_s)
-            first_call = False
-
-            progress.update(
-                task, description=f"Page {label} — transcribing …"
-            )
-            try:
-                text = gclient.transcribe_chunk(
-                    client=client,
-                    model=config.model,
-                    file_uri=file_uri,
-                    system_prompt=system_prompt,
-                    user_input=PAGE_INPUT_TEXT,
-                    page_label=label,
-                )
-            except RuntimeError as exc:
-                _LOG.error("Page %s failed: %s", label, exc)
-                sm.mark_failed(state, first, last, str(exc), state_path)
-                progress.advance(task, 1)
-                continue
-
-            # Save as page_XXX[suffix].xml (zero-padded to 3 digits).
-            out_name = f"page_{first:03d}{config.suffix}.xml"
-            out_path = output_dir / out_name
-            out_path.write_text(text, encoding="utf-8")
-            _LOG.info("Saved → %s", out_path)
-
-            sm.mark_completed(state, first, last, out_name, state_path)
-            progress.advance(task, 1)
-            progress.update(task, description=f"Page {label} — done.")
 
     _print_summary(state, ranges, output_dir)
 
@@ -201,6 +192,7 @@ def run_experiment(
                 system_prompt=system_prompt,
                 user_input=PAGE_INPUT_TEXT,
                 page_label=label,
+                temperature=config.temperature,
             )
             out_path = output_dir / f"experiment-{tag}-page-{first:03d}.xml"
             out_path.write_text(text, encoding="utf-8")
@@ -214,7 +206,253 @@ def run_experiment(
     )
 
 
-# ---  Private helpers ---
+# --- Private: sequential and parallel execution paths ---
+
+
+def _run_sequential(
+    *,
+    pending: list[tuple[int, int]],
+    config: Config,
+    client: gclient.genai.Client,
+    system_prompt: str,
+    audit_prompt: str | None,
+    pdf_path: Path,
+    output_dir: Path,
+    chunks_dir: Path,
+    state: dict[str, Any],
+    state_path: Path,
+    state_lock: threading.Lock,
+    progress: Progress,
+    task: Any,
+) -> None:
+    """Processes pending pages one at a time with an inter-request delay.
+
+    Args:
+        pending: Ordered list of ``(first, last)`` page ranges to process.
+        config: Runtime configuration.
+        client: Authenticated Gemini client.
+        system_prompt: Loaded system prompt string.
+        audit_prompt: Loaded auditor system prompt string, or None if auditing
+            is disabled.
+        pdf_path: Path to the source PDF.
+        output_dir: Directory for XML output files.
+        chunks_dir: Directory for temporary chunk PDFs.
+        state: Mutable state dictionary shared with the caller.
+        state_path: Path to the state JSON file.
+        state_lock: Lock serialising state writes (unused in sequential
+            mode but kept for interface consistency).
+        progress: Rich Progress instance.
+        task: Rich task ID for progress updates.
+    """
+    first_call = True
+    for first, last in pending:
+        label = sm.chunk_key(first, last)
+        progress.update(task, description=f"Page {label} — extracting …")
+
+        if not first_call:
+            time.sleep(config.inter_request_delay_s)
+        first_call = False
+
+        _process_page(
+            first=first,
+            last=last,
+            startup_delay=0.0,
+            pdf_path=pdf_path,
+            output_dir=output_dir,
+            chunks_dir=chunks_dir,
+            model=config.model,
+            suffix=config.suffix,
+            client=client,
+            system_prompt=system_prompt,
+            temperature=config.temperature,
+            audit_prompt=audit_prompt,
+            state=state,
+            state_path=state_path,
+            state_lock=state_lock,
+        )
+        progress.advance(task)
+        progress.update(task, description=f"Page {label} — done.")
+
+
+def _run_parallel(
+    *,
+    pending: list[tuple[int, int]],
+    config: Config,
+    client: gclient.genai.Client,
+    system_prompt: str,
+    audit_prompt: str | None,
+    pdf_path: Path,
+    output_dir: Path,
+    chunks_dir: Path,
+    state: dict[str, Any],
+    state_path: Path,
+    state_lock: threading.Lock,
+    progress: Progress,
+    task: Any,
+) -> None:
+    """Processes pending pages with a ThreadPoolExecutor.
+
+    Workers are staggered at startup: worker slot ``i`` sleeps
+    ``(i % workers) * delay`` seconds before its first API call, spreading
+    the initial burst across the delay window.  Tenacity handles any
+    subsequent 429s via exponential back-off.
+
+    Args:
+        pending: List of ``(first, last)`` page ranges to process.
+        config: Runtime configuration (``workers`` and
+            ``inter_request_delay_s`` are read here).
+        client: Authenticated Gemini client.
+        system_prompt: Loaded system prompt string.
+        audit_prompt: Loaded auditor system prompt string, or None if auditing
+            is disabled.
+        pdf_path: Path to the source PDF.
+        output_dir: Directory for XML output files.
+        chunks_dir: Directory for temporary chunk PDFs.
+        state: Mutable state dictionary.
+        state_path: Path to the state JSON file.
+        state_lock: Lock serialising state writes across threads.
+        progress: Rich Progress instance (thread-safe).
+        task: Rich task ID for progress updates.
+    """
+    shared: dict[str, Any] = dict(
+        pdf_path=pdf_path,
+        output_dir=output_dir,
+        chunks_dir=chunks_dir,
+        model=config.model,
+        suffix=config.suffix,
+        client=client,
+        system_prompt=system_prompt,
+        temperature=config.temperature,
+        audit_prompt=audit_prompt,
+        state=state,
+        state_path=state_path,
+        state_lock=state_lock,
+    )
+
+    with ThreadPoolExecutor(max_workers=config.workers) as pool:
+        futures = {
+            pool.submit(
+                _process_page,
+                first=first,
+                last=last,
+                startup_delay=(
+                    (i % config.workers) * config.inter_request_delay_s
+                ),
+                **shared,
+            ): (first, last)
+            for i, (first, last) in enumerate(pending)
+        }
+        for fut in as_completed(futures):
+            first, last = futures[fut]
+            try:
+                fut.result()
+            except Exception as exc:  # noqa: BLE001
+                _LOG.error(
+                    "Unhandled exception on page %s: %s",
+                    sm.chunk_key(first, last), exc,
+                )
+            progress.advance(task)
+
+
+# --- Private: per-page worker ---
+
+
+def _process_page(
+    *,
+    first: int,
+    last: int,
+    startup_delay: float,
+    pdf_path: Path,
+    output_dir: Path,
+    chunks_dir: Path,
+    model: str,
+    suffix: str,
+    client: gclient.genai.Client,
+    system_prompt: str,
+    temperature: float,
+    audit_prompt: str | None,
+    state: dict[str, Any],
+    state_path: Path,
+    state_lock: threading.Lock,
+) -> None:
+    """Extracts, uploads, and transcribes one page, then persists the result.
+
+    This function is the unit of work for both sequential and parallel
+    execution paths.  All filesystem writes except the state file are
+    inherently per-page and require no locking.  State mutations are
+    serialised with ``state_lock``.
+
+    When ``audit_prompt`` is provided, a second API call re-examines the
+    draft transcription against the uploaded image and removes hallucinated
+    words before the result is written to disk.
+
+    Args:
+        first: First page number (1-indexed, inclusive).
+        last: Last page number (1-indexed, inclusive).
+        startup_delay: Seconds to sleep before making the first API call.
+            Used to stagger parallel workers at startup.
+        pdf_path: Path to the source PDF.
+        output_dir: Directory for XML output files.
+        chunks_dir: Directory for temporary chunk PDFs.
+        model: Primary Gemini model identifier.
+        suffix: Filename suffix, e.g. ``"_v4"``.
+        client: Authenticated Gemini client.
+        system_prompt: Loaded system prompt string.
+        temperature: Sampling temperature forwarded to the transcription call.
+        audit_prompt: Loaded auditor system prompt string, or None to skip the
+            audit pass.
+        state: Shared mutable state dictionary.
+        state_path: Path to the state JSON file.
+        state_lock: Lock protecting ``state`` mutations and file writes.
+    """
+    if startup_delay > 0:
+        _LOG.debug(
+            "Page %s: stagger delay %.1fs.", sm.chunk_key(first, last),
+            startup_delay,
+        )
+        time.sleep(startup_delay)
+
+    label = sm.chunk_key(first, last)
+    chunk_pdf = extract_chunk(pdf_path, first, last, chunks_dir)
+    file_uri = gclient.upload_pdf(client, chunk_pdf)
+
+    try:
+        draft_xml = gclient.transcribe_chunk(
+            client=client,
+            model=model,
+            file_uri=file_uri,
+            system_prompt=system_prompt,
+            user_input=PAGE_INPUT_TEXT,
+            page_label=label,
+            temperature=temperature,
+        )
+    except RuntimeError as exc:
+        _LOG.error("Page %s failed: %s", label, exc)
+        with state_lock:
+            sm.mark_failed(state, first, last, str(exc), state_path)
+        return
+
+    if audit_prompt:
+        text = gclient.audit_transcription(
+            client=client,
+            model=model,
+            file_uri=file_uri,
+            draft_xml=draft_xml,
+            audit_prompt=audit_prompt,
+            page_label=label,
+        )
+    else:
+        text = draft_xml
+
+    out_name = f"page_{first:03d}{suffix}.xml"
+    (output_dir / out_name).write_text(text, encoding="utf-8")
+    _LOG.info("Saved → %s", out_name)
+
+    with state_lock:
+        sm.mark_completed(state, first, last, out_name, state_path)
+
+
+# --- Private helpers ---
 
 
 def _print_summary(

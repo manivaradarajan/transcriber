@@ -140,6 +140,38 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        metavar="N",
+        help=(
+            "Maximum concurrent Gemini API calls (default: 1 = sequential).  "
+            "5 is recommended for paid-tier use.  Free-tier users should "
+            "keep this at 1 to avoid exhausting the low RPM quota.  "
+            "Workers are staggered by --delay seconds at startup to avoid "
+            "a burst; tenacity handles any subsequent 429s."
+        ),
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=0.0,
+        metavar="T",
+        help=(
+            "Sampling temperature (default: 0.0 = greedy, no randomness). "
+            "Raise only for experimentation."
+        ),
+    )
+    parser.add_argument(
+        "--audit",
+        action="store_true",
+        help=(
+            "Run a second auditor API call per page that cross-checks the "
+            "draft transcription against the image and removes hallucinations. "
+            "Doubles API cost."
+        ),
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="Enable DEBUG-level logging.",
@@ -174,6 +206,9 @@ def main() -> None:
     args = parser.parse_args()
     _configure_logging(args.verbose)
 
+    if not 0.0 <= args.temperature <= 2.0:
+        parser.error("--temperature must be between 0.0 and 2.0")
+
     config = Config(
         pdf_path=args.pdf,
         model=args.model,
@@ -186,6 +221,9 @@ def main() -> None:
         start_page=args.start_page,
         end_page=args.end_page,
         suffix=args.suffix,
+        workers=args.workers,
+        temperature=args.temperature,
+        audit=args.audit,
     )
 
     try:
