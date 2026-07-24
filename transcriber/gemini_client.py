@@ -73,10 +73,30 @@ def upload_pdf(client: genai.Client, pdf_path: Path) -> str:
 # --- Transcription ---
 
 
+def _is_daily_quota_exhausted(exc: Exception) -> bool:
+    """Returns True if the exception is a non-retryable daily quota error.
+
+    Google's API returns 429 for both per-minute rate limits (retryable after
+    back-off) and daily quota exhaustion (not retryable until midnight UTC
+    reset).  Daily exhaustion messages contain "daily" or "per day"; retrying
+    them just burns more of the already-exhausted quota.
+
+    Args:
+        exc: The exception to inspect.
+
+    Returns:
+        True when the quota is exhausted for the day.
+    """
+    msg = str(exc).lower()
+    return any(m in msg for m in ("daily", "per day", "per_day"))
+
+
 def _is_retryable(exc: Exception) -> bool:
     """Returns True if the exception is a retryable API error.
 
-    Covers both rate-limit (HTTP 429) and transient server errors (5xx).
+    Covers per-minute rate-limits (HTTP 429) and transient server errors
+    (5xx).  Daily quota exhaustion is explicitly excluded — retrying a daily
+    quota error wastes calls and generates more 429s in the dashboard.
 
     Args:
         exc: The exception to inspect.
@@ -84,6 +104,8 @@ def _is_retryable(exc: Exception) -> bool:
     Returns:
         True when the error is safe to retry with back-off.
     """
+    if _is_daily_quota_exhausted(exc):
+        return False
     markers = (
         "429", "quota", "rate limit", "resource exhausted",
         "500", "502", "503", "504", "service unavailable", "internal",
@@ -184,6 +206,11 @@ def transcribe_chunk(
             )
         return text
     except Exception as primary_exc:
+        if _is_daily_quota_exhausted(primary_exc):
+            raise RuntimeError(
+                f"Daily quota exhausted on {model} — "
+                "quota resets at midnight UTC. Stop and resume tomorrow."
+            ) from primary_exc
         if model == MODEL_PRO:
             raise RuntimeError(
                 f"Page {page_label} failed on {model}: {primary_exc}"
@@ -204,6 +231,11 @@ def transcribe_chunk(
             )
         return text
     except Exception as fallback_exc:
+        if _is_daily_quota_exhausted(fallback_exc):
+            raise RuntimeError(
+                f"Daily quota exhausted on {MODEL_PRO} — "
+                "quota resets at midnight UTC. Stop and resume tomorrow."
+            ) from fallback_exc
         raise RuntimeError(
             f"Page {page_label} failed on both {model} and {MODEL_PRO}: "
             f"{fallback_exc}"
