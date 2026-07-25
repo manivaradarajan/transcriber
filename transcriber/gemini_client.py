@@ -126,6 +126,51 @@ def _is_retryable(exc: Exception) -> bool:
     return any(m in str(exc).lower() for m in markers)
 
 
+def _build_input(
+    file_uri: str,
+    user_input: str,
+    few_shot: tuple[str, str] | None,
+) -> list[dict[str, str]]:
+    """Builds the input list for an Interactions API call.
+
+    When ``few_shot`` is provided, the golden page PDF and its correct XML
+    transcription are prepended so the model sees one concrete image→XML
+    mapping before being asked to transcribe the target page.
+
+    Args:
+        file_uri: Gemini Files API URI for the page to transcribe.
+        user_input: Short user-turn instruction text.
+        few_shot: Optional ``(golden_uri, golden_xml)`` tuple.  The golden
+            URI must already be uploaded to the Files API.
+
+    Returns:
+        List of input dicts ready to pass to ``interactions.create``.
+    """
+    items: list[dict[str, str]] = []
+    if few_shot is not None:
+        golden_uri, golden_xml = few_shot
+        items.append(
+            {"type": "document", "uri": golden_uri, "mime_type": "application/pdf"}
+        )
+        items.append(
+            {
+                "type": "text",
+                "text": (
+                    "EXAMPLE — correct transcription of the page above "
+                    "(use this as the model for character accuracy, XML "
+                    "structure, and fidelity):\n\n"
+                    + golden_xml
+                    + "\n\nNow transcribe the following page in exactly the same way:"
+                ),
+            }
+        )
+    items.append(
+        {"type": "document", "uri": file_uri, "mime_type": "application/pdf"}
+    )
+    items.append({"type": "text", "text": user_input})
+    return items
+
+
 @retry(
     retry=retry_if_exception(_is_retryable),
     wait=wait_exponential(multiplier=1, min=_WAIT_MIN_S, max=_WAIT_MAX_S),
@@ -140,6 +185,7 @@ def _call_api(
     system_prompt: str,
     user_input: str,
     temperature: float = 0.0,
+    few_shot: tuple[str, str] | None = None,
 ) -> str:
     """Makes a single Gemini Interactions API call with tenacity retry.
 
@@ -155,6 +201,8 @@ def _call_api(
         user_input: Short user-turn text.
         temperature: Sampling temperature passed to the model via
             ``generation_config``.  0.0 (default) enables greedy decoding.
+        few_shot: Optional ``(golden_uri, golden_xml)`` pair prepended to the
+            input so the model sees a correct transcription example first.
 
     Returns:
         Raw transcription text from the model (may be empty string).
@@ -167,14 +215,7 @@ def _call_api(
         model=model,
         system_instruction=system_prompt,
         generation_config={"temperature": temperature},
-        input=[
-            {
-                "type": "document",
-                "uri": file_uri,
-                "mime_type": "application/pdf",
-            },
-            {"type": "text", "text": user_input},
-        ],
+        input=_build_input(file_uri, user_input, few_shot),
     )
     return interaction.output_text or ""
 
@@ -187,6 +228,7 @@ def transcribe_chunk(
     user_input: str,
     page_label: str,
     temperature: float = 0.0,
+    few_shot: tuple[str, str] | None = None,
 ) -> str:
     """Transcribes one PDF chunk, falling back to Pro if the primary fails.
 
@@ -202,6 +244,8 @@ def transcribe_chunk(
         user_input: Short user-turn text, e.g. ``"Transcribe this page."``.
         page_label: Human-readable label for logging, e.g. ``"47"``.
         temperature: Sampling temperature forwarded to :func:`_call_api`.
+        few_shot: Optional ``(golden_uri, golden_xml)`` pair forwarded to
+            :func:`_call_api` to prepend a multimodal one-shot example.
 
     Returns:
         Raw transcription text from the model.
@@ -211,7 +255,8 @@ def transcribe_chunk(
     """
     try:
         text = _call_api(
-            client, model, file_uri, system_prompt, user_input, temperature
+            client, model, file_uri, system_prompt, user_input,
+            temperature, few_shot,
         )
         if not text.strip():
             _LOG.warning(
@@ -235,7 +280,8 @@ def transcribe_chunk(
 
     try:
         text = _call_api(
-            client, MODEL_PRO, file_uri, system_prompt, user_input, temperature
+            client, MODEL_PRO, file_uri, system_prompt, user_input,
+            temperature, few_shot,
         )
         if not text.strip():
             _LOG.warning(

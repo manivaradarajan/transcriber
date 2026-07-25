@@ -49,18 +49,34 @@ def run(config: Config) -> None:
         config: Runtime configuration.
 
     Raises:
-        FileNotFoundError: If the source PDF or prompt file is missing.
+        FileNotFoundError: If the source PDF, prompt file, or golden XML
+            path is missing.
+        ValueError: If ``config.golden_page`` is outside the PDF page range.
     """
     pdf_path = Path(config.pdf_path)
     output_dir = Path(config.output_dir)
     chunks_dir = Path(config.chunks_dir)
     state_path = Path(config.state_file)
 
+    if config.golden_xml_path is not None:
+        golden_xml_file = Path(config.golden_xml_path)
+        if not golden_xml_file.exists():
+            raise FileNotFoundError(
+                f"Golden XML file not found: {config.golden_xml_path}"
+            )
+
     output_dir.mkdir(parents=True, exist_ok=True)
 
     system_prompt = load_system_prompt()
     audit_prompt = load_audit_prompt() if config.audit else None
     total_pages = count_pages(pdf_path)
+    few_shot: tuple[str, str] | None = None
+
+    if config.golden_page is not None and not 1 <= config.golden_page <= total_pages:
+        raise ValueError(
+            f"--golden-page {config.golden_page} is out of range "
+            f"(PDF has {total_pages} pages)."
+        )
 
     _CONSOLE.print(
         f"[bold]Source PDF:[/] {pdf_path.name}  "
@@ -79,8 +95,23 @@ def run(config: Config) -> None:
         f"[bold]Delay:[/] {config.inter_request_delay_s}s"
     )
 
-    state = sm.load_state(state_path)
     client = gclient.build_client()
+
+    if config.golden_page is not None and config.golden_xml_path is not None:
+        golden_xml = Path(config.golden_xml_path).read_text(encoding="utf-8").strip()
+        golden_chunk = extract_chunk(
+            pdf_path, config.golden_page, config.golden_page, chunks_dir
+        )
+        _CONSOLE.print(
+            f"[bold]Few-shot:[/] uploading page {config.golden_page} "
+            f"as golden example …"
+        )
+        golden_uri = gclient.upload_pdf(client, golden_chunk)
+        few_shot = (golden_uri, golden_xml)
+        _LOG.debug("Golden URI: %s", golden_uri)
+        _CONSOLE.print("  [green]Done.[/]")
+
+    state = sm.load_state(state_path)
 
     already_done = sum(
         1 for first, last in ranges if sm.is_completed(state, first, last)
@@ -123,6 +154,7 @@ def run(config: Config) -> None:
                     client=client,
                     system_prompt=system_prompt,
                     audit_prompt=audit_prompt,
+                    few_shot=few_shot,
                     pdf_path=pdf_path,
                     output_dir=output_dir,
                     chunks_dir=chunks_dir,
@@ -139,6 +171,7 @@ def run(config: Config) -> None:
                     client=client,
                     system_prompt=system_prompt,
                     audit_prompt=audit_prompt,
+                    few_shot=few_shot,
                     pdf_path=pdf_path,
                     output_dir=output_dir,
                     chunks_dir=chunks_dir,
@@ -195,6 +228,21 @@ def run_experiment(
 
     client = gclient.build_client()
 
+    few_shot: tuple[str, str] | None = None
+    if config.golden_page is not None and config.golden_xml_path is not None:
+        golden_xml = Path(config.golden_xml_path).read_text(encoding="utf-8").strip()
+        golden_chunk = extract_chunk(
+            pdf_path, config.golden_page, config.golden_page, chunks_dir
+        )
+        _CONSOLE.print(
+            f"[bold]Few-shot:[/] uploading page {config.golden_page} "
+            f"as golden example …"
+        )
+        golden_uri = gclient.upload_pdf(client, golden_chunk)
+        few_shot = (golden_uri, golden_xml)
+        _LOG.debug("Golden URI: %s", golden_uri)
+        _CONSOLE.print("  [green]Done.[/]")
+
     for model_id, tag in [(MODEL_FLASH, "flash"), (MODEL_PRO, "pro")]:
         _CONSOLE.print(f"\n[bold]--- {model_id} ---[/]")
         for first, last in ranges:
@@ -209,6 +257,7 @@ def run_experiment(
                 user_input=PAGE_INPUT_TEXT,
                 page_label=label,
                 temperature=config.temperature,
+                few_shot=few_shot,
             )
             out_path = output_dir / f"experiment-{tag}-page-{first:03d}.xml"
             out_path.write_text(text, encoding="utf-8")
@@ -232,6 +281,7 @@ def _run_sequential(
     client: gclient.genai.Client,
     system_prompt: str,
     audit_prompt: str | None,
+    few_shot: tuple[str, str] | None,
     pdf_path: Path,
     output_dir: Path,
     chunks_dir: Path,
@@ -250,6 +300,8 @@ def _run_sequential(
         system_prompt: Loaded system prompt string.
         audit_prompt: Loaded auditor system prompt string, or None if auditing
             is disabled.
+        few_shot: Optional ``(golden_uri, golden_xml)`` pair for multimodal
+            one-shot prompting, or None to skip.
         pdf_path: Path to the source PDF.
         output_dir: Directory for XML output files.
         chunks_dir: Directory for temporary chunk PDFs.
@@ -283,6 +335,7 @@ def _run_sequential(
                 system_prompt=system_prompt,
                 temperature=config.temperature,
                 audit_prompt=audit_prompt,
+                few_shot=few_shot,
                 state=state,
                 state_path=state_path,
                 state_lock=state_lock,
@@ -300,6 +353,7 @@ def _run_parallel(
     client: gclient.genai.Client,
     system_prompt: str,
     audit_prompt: str | None,
+    few_shot: tuple[str, str] | None,
     pdf_path: Path,
     output_dir: Path,
     chunks_dir: Path,
@@ -324,6 +378,8 @@ def _run_parallel(
         system_prompt: Loaded system prompt string.
         audit_prompt: Loaded auditor system prompt string, or None if auditing
             is disabled.
+        few_shot: Optional ``(golden_uri, golden_xml)`` pair for multimodal
+            one-shot prompting, or None to skip.
         pdf_path: Path to the source PDF.
         output_dir: Directory for XML output files.
         chunks_dir: Directory for temporary chunk PDFs.
@@ -343,6 +399,7 @@ def _run_parallel(
         system_prompt=system_prompt,
         temperature=config.temperature,
         audit_prompt=audit_prompt,
+        few_shot=few_shot,
         state=state,
         state_path=state_path,
         state_lock=state_lock,
@@ -398,6 +455,7 @@ def _process_page(
     system_prompt: str,
     temperature: float,
     audit_prompt: str | None,
+    few_shot: tuple[str, str] | None,
     state: dict[str, Any],
     state_path: Path,
     state_lock: threading.Lock,
@@ -428,6 +486,8 @@ def _process_page(
         temperature: Sampling temperature forwarded to the transcription call.
         audit_prompt: Loaded auditor system prompt string, or None to skip the
             audit pass.
+        few_shot: Optional ``(golden_uri, golden_xml)`` pair forwarded to
+            :func:`transcribe_chunk` for multimodal one-shot prompting.
         state: Shared mutable state dictionary.
         state_path: Path to the state JSON file.
         state_lock: Lock protecting ``state`` mutations and file writes.
@@ -452,6 +512,7 @@ def _process_page(
             user_input=PAGE_INPUT_TEXT,
             page_label=label,
             temperature=temperature,
+            few_shot=few_shot,
         )
     except DailyQuotaExhaustedError:
         raise  # propagate to abort the entire run — do not mark as failed

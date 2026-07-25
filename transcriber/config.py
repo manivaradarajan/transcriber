@@ -64,6 +64,13 @@ class Config:
         audit: If True, run a second "auditor" API call per page that compares
             the draft transcription against the image and removes hallucinated
             words. Doubles API cost and latency.
+        golden_page: Page number (1-indexed) to use as a multimodal few-shot
+            example.  The page is extracted from the PDF, uploaded once, and
+            prepended to every transcription call so the model sees a correct
+            image→XML mapping before transcribing each new page.  None = no
+            few-shot example.
+        golden_xml_path: Path to the golden XML file that pairs with
+            ``golden_page``.  Required when ``golden_page`` is set.
     """
 
     pdf_path: str = "chanmed1.pdf"
@@ -80,3 +87,5 @@ class Config:
     workers: int = 1
     temperature: float = 0.0
     audit: bool = False
+    golden_page: int | None = None
+    golden_xml_path: str | None = None

@@ -172,6 +172,26 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--golden-page",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Page number (1-indexed) to use as a multimodal few-shot example. "
+            "The page is extracted from the PDF, uploaded once, and prepended "
+            "to every transcription call.  Requires --golden-xml."
+        ),
+    )
+    parser.add_argument(
+        "--golden-xml",
+        default=None,
+        metavar="FILE",
+        help=(
+            "Path to the golden XML file paired with --golden-page "
+            "(e.g. page6.golden.xml).  Required when --golden-page is set."
+        ),
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="Enable DEBUG-level logging.",
@@ -209,6 +229,9 @@ def main() -> None:
     if not 0.0 <= args.temperature <= 2.0:
         parser.error("--temperature must be between 0.0 and 2.0")
 
+    if (args.golden_page is None) != (args.golden_xml is None):
+        parser.error("--golden-page and --golden-xml must be used together")
+
     config = Config(
         pdf_path=args.pdf,
         model=args.model,
@@ -224,6 +247,8 @@ def main() -> None:
         workers=args.workers,
         temperature=args.temperature,
         audit=args.audit,
+        golden_page=args.golden_page,
+        golden_xml_path=args.golden_xml,
     )
 
     try:
