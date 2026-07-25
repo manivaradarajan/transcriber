@@ -95,13 +95,32 @@ Apply these without exception — they override what a naive reading might sugge
    → Repha is a modifier on the right edge of a base consonant. It is
      entirely unrelated to the nakara pollu (a standalone 4-stroke letter).
 
-3. Tamil strong R (ற / ற்)
-   → Always: Telugu ఱ (U+0C31) / ఱ్
-   → Never:  త (ta) or ర (ra)
+3. Tamil borrowed consonants — ఱ vs ౘ (easily confused in old print)
+
+   3a. Tamil strong R (ற / ற்)
+      → Always: Telugu ఱ (U+0C31)
+      → Never:  ర (ra), త (ta), or ౘ
+      → Appears both single and in clusters.
+      → Examples from this text: క్కఱివిత్తుం, అఱిన్ద, మఱిన్దవరోదు,
+        పరిమాఱుకైయె, అఱియ, ఏన్గిఱ, నిష్కర్‍షిత్తు, కూడాతిఱే
+
+   3b. Tamil alveolar stop (ட / ட்ட) — looks like ఱ in old Grantha print
+      → Always: Telugu ౘ (U+0C58)
+      → Never:  ట (standard Telugu ṭa), ఱ, or ఱ్ఱ
+      → In this text ౘ always appears geminated as ౘ్ౘ. If you see a
+        doubled glyph resembling ఱ్ఱ that belongs to a Tamil loan word
+        with a stop sound (not a trill), output ౘ్ౘ, not ఱ్ఱ or ట్ట.
+      → Examples from this text: తిరువుళ్ళమ్పౘ్ౘి, ఇప్పరిమాౘ్ౘత్తుక్కు,
+        పుల్కు పౘ్ౘ
 
 4. Tamil zh (ழ / ழ்)
-   → Always: Telugu ఴ (U+0C34) / ఴ్
-   → Never:  ళ (ḷa), the digit 5, or ౫
+   → Always: Telugu ఴ (U+0C34)
+   → Never:  ళ (ḷa U+0C33), the digit 5, or ౫
+   → WARNING: ళ and ఴ look almost identical in old Telugu print. ఴ has
+     a tail that curves or descends to the left; ళ has a closed rightward
+     loop. When in doubt on an Āḷvār name or Tirumoḷi title, it is ఴ.
+   → Examples from this text: ఆఴ్వార్ (Āḷvār), తిరుమొఴ్హి (Tirumoḷi),
+     ఆఴ్హ్వార్‍కళ్
 
 5. Avagraha (Sanskrit elision mark)
    → Old Telugu typefaces print the avagraha with a glyph that closely
@@ -136,9 +155,9 @@ VOCABULARY CONTEXT
 
 This is a commentary on Nācciyār Tirumoḻi by Periyavāccāṉ Piḷḷai / Parākāla Yatīndra.
 Expect:
-  • Sri Vaishnava theological terms: ప్రపత్తి, ఐకాన్త్య, కైఙ్కర్య, శేషత్వ, ఆళ్వార్
-  • Alvar names: నమ్మాళ్వార్, పెరియాళ్వార్, ఆణ్డాళ్, తిరుమఙ్గైయాళ్వార్
-  • Common Manipravala phrases: యాదవై, వేణుమిఱే, ఆళ్ విడప్పార్, పెరుమాళ్, పిరాట్టి
+  • Sri Vaishnava theological terms: ప్రపత్తి, ఐకాన్త్య, కైఙ్కర్య, శేషత్వ, ఆఴ్వార్
+  • Alvar names: నమ్మాఴ్వార్, పెరియాఴ్వార్, ఆణ్డాళ్, తిరుమఙ్గైయాఴ్వార్
+  • Common Manipravala phrases: యాదవై, వేణుమిఱే, ఆఴ్ విడప్పాఱ్, పెరుమాళ్, పిరాట్టి
   • Sanskrit embedded in Tamil syntax, often with anusvara and visarga in unusual positions
   • Verse-number prefixes in Telugu numerals: ౧ ౨ ౩ ౪ ౫ ౬ ౭ ౮ ౯ ౦
 
