@@ -58,25 +58,11 @@ def run(config: Config) -> None:
     chunks_dir = Path(config.chunks_dir)
     state_path = Path(config.state_file)
 
-    if config.golden_xml_path is not None:
-        golden_xml_file = Path(config.golden_xml_path)
-        if not golden_xml_file.exists():
-            raise FileNotFoundError(
-                f"Golden XML file not found: {config.golden_xml_path}"
-            )
-
     output_dir.mkdir(parents=True, exist_ok=True)
 
     system_prompt = load_system_prompt()
     audit_prompt = load_audit_prompt() if config.audit else None
     total_pages = count_pages(pdf_path)
-    few_shot: tuple[str, str] | None = None
-
-    if config.golden_page is not None and not 1 <= config.golden_page <= total_pages:
-        raise ValueError(
-            f"--golden-page {config.golden_page} is out of range "
-            f"(PDF has {total_pages} pages)."
-        )
 
     _CONSOLE.print(
         f"[bold]Source PDF:[/] {pdf_path.name}  "
@@ -96,20 +82,13 @@ def run(config: Config) -> None:
     )
 
     client = gclient.build_client()
-
-    if config.golden_page is not None and config.golden_xml_path is not None:
-        golden_xml = Path(config.golden_xml_path).read_text(encoding="utf-8").strip()
-        golden_chunk = extract_chunk(
-            pdf_path, config.golden_page, config.golden_page, chunks_dir
-        )
-        _CONSOLE.print(
-            f"[bold]Few-shot:[/] uploading page {config.golden_page} "
-            f"as golden example …"
-        )
-        golden_uri = gclient.upload_pdf(client, golden_chunk)
-        few_shot = (golden_uri, golden_xml)
-        _LOG.debug("Golden URI: %s", golden_uri)
-        _CONSOLE.print("  [green]Done.[/]")
+    few_shot = _setup_few_shot(
+        config=config,
+        pdf_path=pdf_path,
+        chunks_dir=chunks_dir,
+        client=client,
+        total_pages=total_pages,
+    )
 
     state = sm.load_state(state_path)
 
@@ -205,10 +184,18 @@ def run_experiment(
     ``output/experiment-pro-page-*.xml`` so you can compare them manually
     and choose the model for the full run.
 
+    When ``config.golden_page`` and ``config.golden_xml_path`` are both set,
+    a multimodal few-shot example is uploaded and passed to every transcription
+    call, exactly as in the normal :func:`run` path.
+
     Args:
         config: Base configuration (model field is overridden internally).
         exp_first: First page of the experiment range (default 1).
         exp_last: Last page of the experiment range (default 5).
+
+    Raises:
+        FileNotFoundError: If ``config.golden_xml_path`` does not exist on disk.
+        ValueError: If ``config.golden_page`` is outside the PDF page range.
     """
     pdf_path = Path(config.pdf_path)
     output_dir = Path(config.output_dir)
@@ -227,21 +214,13 @@ def run_experiment(
     )
 
     client = gclient.build_client()
-
-    few_shot: tuple[str, str] | None = None
-    if config.golden_page is not None and config.golden_xml_path is not None:
-        golden_xml = Path(config.golden_xml_path).read_text(encoding="utf-8").strip()
-        golden_chunk = extract_chunk(
-            pdf_path, config.golden_page, config.golden_page, chunks_dir
-        )
-        _CONSOLE.print(
-            f"[bold]Few-shot:[/] uploading page {config.golden_page} "
-            f"as golden example …"
-        )
-        golden_uri = gclient.upload_pdf(client, golden_chunk)
-        few_shot = (golden_uri, golden_xml)
-        _LOG.debug("Golden URI: %s", golden_uri)
-        _CONSOLE.print("  [green]Done.[/]")
+    few_shot = _setup_few_shot(
+        config=config,
+        pdf_path=pdf_path,
+        chunks_dir=chunks_dir,
+        client=client,
+        total_pages=total_pages,
+    )
 
     for model_id, tag in [(MODEL_FLASH, "flash"), (MODEL_PRO, "pro")]:
         _CONSOLE.print(f"\n[bold]--- {model_id} ---[/]")
@@ -269,6 +248,79 @@ def run_experiment(
         f"Compare flash vs pro files in [cyan]{output_dir}/[/] "
         "to choose your model for the full run."
     )
+
+
+# --- Private: setup helpers ---
+
+
+def _setup_few_shot(
+    *,
+    config: Config,
+    pdf_path: Path,
+    chunks_dir: Path,
+    client: gclient.genai.Client,
+    total_pages: int,
+) -> tuple[str, str] | None:
+    """Validates golden-page config, uploads the example, and returns few-shot data.
+
+    Called by both :func:`run` and :func:`run_experiment` so validation and
+    upload logic live in exactly one place.
+
+    Args:
+        config: Runtime configuration.
+        pdf_path: Path to the source PDF.
+        chunks_dir: Directory for temporary chunk PDFs.
+        client: Authenticated Gemini client.
+        total_pages: Total page count of the PDF, used for bounds checking.
+
+    Returns:
+        A ``(golden_uri, golden_xml)`` pair ready for use as a few-shot
+        example, or ``None`` when neither or only one of
+        ``config.golden_page`` / ``config.golden_xml_path`` is set.
+
+    Raises:
+        FileNotFoundError: If ``config.golden_xml_path`` does not exist on
+            disk.
+        ValueError: If ``config.golden_page`` is outside the PDF page range.
+    """
+    both_set = (
+        config.golden_page is not None and config.golden_xml_path is not None
+    )
+    either_set = (
+        config.golden_page is not None or config.golden_xml_path is not None
+    )
+    if not both_set:
+        if either_set:
+            _LOG.warning(
+                "Few-shot skipped: both --golden-page and --golden-xml must "
+                "be supplied together (got only one)."
+            )
+        return None
+
+    golden_xml_file = Path(config.golden_xml_path)  # type: ignore[arg-type]
+    if not golden_xml_file.exists():
+        raise FileNotFoundError(
+            f"Golden XML file not found: {config.golden_xml_path}"
+        )
+
+    if not 1 <= config.golden_page <= total_pages:  # type: ignore[operator]
+        raise ValueError(
+            f"--golden-page {config.golden_page} is out of range "
+            f"(PDF has {total_pages} pages)."
+        )
+
+    golden_xml = golden_xml_file.read_text(encoding="utf-8").strip()
+    golden_chunk = extract_chunk(
+        pdf_path, config.golden_page, config.golden_page, chunks_dir
+    )
+    _CONSOLE.print(
+        f"[bold]Few-shot:[/] uploading page {config.golden_page} "
+        f"as golden example …"
+    )
+    golden_uri = gclient.upload_pdf(client, golden_chunk)
+    _LOG.debug("Golden URI: %s", golden_uri)
+    _CONSOLE.print("  [green]Done.[/]")
+    return (golden_uri, golden_xml)
 
 
 # --- Private: sequential and parallel execution paths ---
